@@ -10,7 +10,8 @@ Kamerayı market raf etiketine tuttuğunuzda **ürün adını ve fiyatını otom
 - **Yerel Kayıt:** Telefon ekranı kilitlense veya uygulamadan çıksanız bile sepetiniz korunur.
 
 ## Kurulum (APK)
-[Releases](../../releases) sayfasından en güncel `MarketSayar-v1.0.0.apk` dosyasını telefonunuza indirip kurabilirsiniz.
+Telefonunuza doğrudan indirip kurmak için:
+👉 **[MarketSayar-v1.0.0.apk İndir](https://github.com/alpermsencan/MarketSayar/raw/apk/MarketSayar-v1.0.0.apk)** (Android 7.0+)
 
 ## Derleme (Geliştiriciler İçin)
 ```bash
