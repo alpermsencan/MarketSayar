@@ -2,6 +2,7 @@ package com.marketsayar.app.parser
 
 import com.marketsayar.app.model.OcrLine
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,13 +23,13 @@ class PriceTagParserTest {
         val result = PriceTagParser.parse(lines)
         assertNotNull(result)
         assertEquals(44.90, result!!.price, 0.001)
+        assertFalse(result.isPerKg)
         assertTrue(result.productName!!.contains("Sütaş", ignoreCase = true))
         assertTrue(result.productName!!.contains("Süt", ignoreCase = true))
     }
 
     @Test
     fun parsesSplitSuperscriptKurusTag() {
-        // Common BİM / A101 / Migros style: big "129" next to smaller ",95"
         val lines = listOf(
             OcrLine("ÜLKER ÇİKOLATALI GOFRET 5'Lİ", 20, 15, 420, 55),
             OcrLine("129", 100, 90, 260, 195),
@@ -39,6 +40,7 @@ class PriceTagParserTest {
         val result = PriceTagParser.parse(lines)
         assertNotNull(result)
         assertEquals(129.95, result!!.price, 0.001)
+        assertFalse(result.isPerKg)
         assertTrue(result.productName!!.contains("Ülker", ignoreCase = true))
     }
 
@@ -53,7 +55,52 @@ class PriceTagParserTest {
         val result = PriceTagParser.parse(lines)
         assertNotNull(result)
         assertEquals(1249.90, result!!.price, 0.001)
+        assertFalse(result.isPerKg)
         assertTrue(result.productName!!.contains("Zeytinyağı", ignoreCase = true))
+    }
+
+    @Test
+    fun detectsPerKgProduceTagWithTlPerKg() {
+        val lines = listOf(
+            OcrLine("SALKIM DOMATES", 20, 15, 360, 58),
+            OcrLine("49,90 TL/KG", 80, 90, 380, 185)
+        )
+
+        val result = PriceTagParser.parse(lines)
+        assertNotNull(result)
+        assertEquals(49.90, result!!.price, 0.001)
+        assertTrue(result.isPerKg)
+        assertTrue(result.productName!!.contains("Domates", ignoreCase = true))
+    }
+
+    @Test
+    fun detectsPerKgTagWithStandaloneKiloLabel() {
+        val lines = listOf(
+            OcrLine("DANA KIYMA", 20, 15, 320, 55),
+            OcrLine("KİLO FİYATI", 20, 62, 180, 88),
+            OcrLine("549", 90, 95, 250, 195),
+            OcrLine(",90 ₺", 255, 100, 340, 148)
+        )
+
+        val result = PriceTagParser.parse(lines)
+        assertNotNull(result)
+        assertEquals(549.90, result!!.price, 0.001)
+        assertTrue(result.isPerKg)
+        assertTrue(result.productName!!.contains("Dana", ignoreCase = true))
+    }
+
+    @Test
+    fun packagedMultiKgProductIsNotTreatedAsPerKg() {
+        val lines = listOf(
+            OcrLine("SÖKE UN 5 KG", 20, 15, 340, 58),
+            OcrLine("119,90 TL", 90, 95, 340, 190),
+            OcrLine("Birim Fiyatı: 23,98 TL/KG", 20, 210, 300, 234)
+        )
+
+        val result = PriceTagParser.parse(lines)
+        assertNotNull(result)
+        assertEquals(119.90, result!!.price, 0.001)
+        assertFalse(result.isPerKg)
     }
 
     @Test
@@ -68,19 +115,17 @@ class PriceTagParserTest {
         assertTrue(r2 is ScanStabilizer.Result.Confirmed)
         assertEquals(44.90, (r2 as ScanStabilizer.Result.Confirmed).tag.price, 0.001)
 
-        // Still staring at same tag -> Cooldown
         val r3 = stabilizer.onFrame(tag, 1400L)
         assertTrue(r3 is ScanStabilizer.Result.Cooldown)
 
-        // Move away for 600ms -> resets lock
         stabilizer.onFrame(null, 1600L)
         stabilizer.onFrame(null, 2200L)
 
-        // Now scanning a new tag works immediately
-        val tag2 = com.marketsayar.app.model.ParsedTag("Ekmek", 15.00)
+        val tag2 = com.marketsayar.app.model.ParsedTag("Domates", 49.90, isPerKg = true)
         assertTrue(stabilizer.onFrame(tag2, 2300L) is ScanStabilizer.Result.Reading)
         val confirmed2 = stabilizer.onFrame(tag2, 2450L)
         assertTrue(confirmed2 is ScanStabilizer.Result.Confirmed)
-        assertEquals(15.00, (confirmed2 as ScanStabilizer.Result.Confirmed).tag.price, 0.001)
+        assertEquals(49.90, (confirmed2 as ScanStabilizer.Result.Confirmed).tag.price, 0.001)
+        assertTrue(confirmed2.tag.isPerKg)
     }
 }

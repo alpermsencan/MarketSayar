@@ -7,11 +7,30 @@ data class CartItem(
     val name: String,
     val unitPrice: Double,
     val quantity: Int = 1,
+    val isByWeight: Boolean = false,
+    val weightKg: Double = 1.0,
     val addedByCamera: Boolean = true,
     val timestampMs: Long = System.currentTimeMillis()
 ) {
     val lineTotal: Double
-        get() = unitPrice * quantity
+        get() = if (isByWeight) {
+            Math.round(unitPrice * weightKg * 100.0) / 100.0
+        } else {
+            Math.round(unitPrice * quantity * 100.0) / 100.0
+        }
+}
+
+data class ShoppingBasket(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val items: List<CartItem> = emptyList(),
+    val createdAtMs: Long = System.currentTimeMillis()
+) {
+    val totalAmount: Double
+        get() = items.sumOf { it.lineTotal }
+
+    val totalCount: Int
+        get() = items.sumOf { if (it.isByWeight) 1 else it.quantity }
 }
 
 data class OcrLine(
@@ -29,5 +48,6 @@ data class OcrLine(
 
 data class ParsedTag(
     val productName: String?,
-    val price: Double
+    val price: Double,
+    val isPerKg: Boolean = false
 )

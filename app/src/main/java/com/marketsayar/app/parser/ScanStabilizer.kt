@@ -22,6 +22,7 @@ class ScanStabilizer(
 
     private var candidatePrice: Double? = null
     private var candidateBestName: String? = null
+    private var candidateIsPerKg: Boolean = false
     private var matchCount: Int = 0
     private var lastMatchTimeMs: Long = 0L
 
@@ -34,7 +35,6 @@ class ScanStabilizer(
             if (emptySinceMs == null) {
                 emptySinceMs = nowMs
             } else if (nowMs - emptySinceMs!! >= clearResetMs) {
-                // Camera moved away from the previous tag -> unlock immediately for next item
                 lastConfirmedPrice = null
                 resetCandidate()
             }
@@ -43,16 +43,13 @@ class ScanStabilizer(
 
         emptySinceMs = null
 
-        // If we are still pointing at the exact same tag right after confirming it, stay in cooldown
         val sameAsLastConfirmed = lastConfirmedPrice != null &&
             abs(lastConfirmedPrice!! - tag.price) < 0.01
 
         if (sameAsLastConfirmed) {
-            // Keep locked while staring at the exact same price tag
             return Result.Cooldown
         }
 
-        // Brief global cooldown between distinct tags so hand movement doesn't trigger mid-transition
         if (nowMs - lastConfirmedTimeMs < cooldownMs && lastConfirmedPrice != null) {
             return Result.Cooldown
         }
@@ -65,9 +62,11 @@ class ScanStabilizer(
             matchCount++
             lastMatchTimeMs = nowMs
             candidateBestName = pickBetterName(candidateBestName, tag.productName)
+            candidateIsPerKg = candidateIsPerKg || tag.isPerKg
         } else {
             candidatePrice = tag.price
             candidateBestName = tag.productName
+            candidateIsPerKg = tag.isPerKg
             matchCount = 1
             lastMatchTimeMs = nowMs
         }
@@ -75,7 +74,8 @@ class ScanStabilizer(
         return if (matchCount >= requiredMatches) {
             val confirmed = ParsedTag(
                 productName = candidateBestName,
-                price = candidatePrice!!
+                price = candidatePrice!!,
+                isPerKg = candidateIsPerKg
             )
             lastConfirmedPrice = confirmed.price
             lastConfirmedTimeMs = nowMs
@@ -83,7 +83,7 @@ class ScanStabilizer(
             Result.Confirmed(confirmed)
         } else {
             Result.Reading(
-                tag = ParsedTag(candidateBestName, candidatePrice!!),
+                tag = ParsedTag(candidateBestName, candidatePrice!!, candidateIsPerKg),
                 progress = matchCount.toFloat() / requiredMatches.toFloat()
             )
         }
@@ -99,6 +99,7 @@ class ScanStabilizer(
     private fun resetCandidate() {
         candidatePrice = null
         candidateBestName = null
+        candidateIsPerKg = false
         matchCount = 0
         lastMatchTimeMs = 0L
     }

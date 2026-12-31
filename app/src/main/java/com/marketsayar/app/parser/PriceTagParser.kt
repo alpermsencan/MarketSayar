@@ -11,7 +11,8 @@ import kotlin.math.abs
  * Handles:
  * - Turkish comma decimals (49,90 / 1.249,90) and dot decimals (49.90)
  * - Superscript / split kuruş layout (e.g., big "49" next to smaller ",90" or "90")
- * - Filtering out unit prices ("Birim Fiyatı", "/kg", "/lt"), dates, barcodes, and weights
+ * - Detecting weighed / per-kg items (manav, kasap, şarküteri: "TL/KG", "KİLO", "KG FİYATI")
+ * - Filtering out unit-price footnotes ("Birim Fiyatı", "1 KG = ..."), dates, barcodes, and weights
  * - Extracting clean product names above the main price
  */
 object PriceTagParser {
@@ -42,15 +43,29 @@ object PriceTagParser {
     // Matches standalone integer (for pairing with adjacent superscript kurus or very large whole price)
     private val standaloneIntRegex = Regex("""^\s*(?:₺|TL|tl)?\s*(\d{1,4})\s*$""")
 
-    // Matches standalone kurus like ",90", ".95", "90", "90 TL", "95₺"
-    private val standaloneKurusRegex = Regex("""^\s*[.,]?\s*(\d{2})\s*(?:₺|TL|tl|Ł|t)?\s*$""")
+    // Matches standalone kurus like ",90", ".95", "90", "90 TL", "95₺", ",90 TL/KG"
+    private val standaloneKurusRegex = Regex("""^\s*[.,]?\s*(\d{2})\s*(?:₺|TL|tl|Ł|t)?(?:\s*/\s*kg|\s*kg)?\s*$""", RegexOption.IGNORE_CASE)
 
-    // Lines containing these are almost certainly unit-price or metadata, not the product selling price
-    private val unitPriceKeywords = listOf(
-        "birim", "/kg", "/lt", "/gr", "/ml", "/ad", "kg fiyat", "lt fiyat",
-        "1 kg", "1kg", "1 lt", "1lt", "100 g", "100g", "100 gr", "100gr",
-        "100 ml", "100ml", "adet fiyat", "kg:", "lt:"
+    // Explicit unit-price footnotes on packaged products (always penalized)
+    private val explicitUnitFootnoteKeywords = listOf(
+        "birim", "100 g", "100g", "100 gr", "100gr", "100 ml", "100ml",
+        "1 kg =", "1kg =", "1 lt =", "1lt =", "adet fiyat", "/gr", "/ml", "/lt", "/ad"
     )
+
+    // Per-kg indicators when attached to the main price or standing as a kg-price label
+    private val perKgPriceRegex = Regex(
+        """(?:/\s*kg\b|\btl\s*/\s*kg\b|₺\s*/\s*kg\b|\bkg\s*fiyat|\bkilo\s*fiyat|\bkilogram\b|\bkilo\b|\bkg\s*$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Standalone KG / KİLO / TL/KG marker line near a main price (NOT a packaged weight like "5 KG UN")
+    private val standaloneKgLabelRegex = Regex(
+        """^\s*(?:₺|tl)?\s*/?\s*(?:1\s*)?(?:kg|kilo|kilogram)(?:\s*fiyat[ıi]?)?\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Packaged multi-kg weight inside a product name (e.g. "5 KG", "2,5 KG") -> NOT a weighed produce tag
+    private val packagedMultiKgRegex = Regex("""\b(?:[2-9]|\d{2,}|0[.,]\d+)\s*kg\b""", RegexOption.IGNORE_CASE)
 
     // Boilerplate lines to exclude when extracting product name
     private val boilerplateKeywords = listOf(
@@ -60,7 +75,7 @@ object PriceTagParser {
         "türkiye", "turkiye", "kdv dahil", "kdv", "barkod", "ürün kodu", "urun kodu",
         "eski fiyat", "yeni fiyat", "indirim", "kampanya", "stok",
         "money", "migros", "carrefour", "a101", "bim", "şok", "sok", "tarım kredi",
-        "fiyatı", "fiyati", "tarihi", "tarih:"
+        "fiyatı", "fiyati", "tarihi", "tarih:", "kg fiyat", "kilo fiyat"
     )
 
     private val weightTokenRegex = Regex("""\b\d+\s*(?:kg|gr|g|lt|l|ml|cl|adet|ad|li|lı|lu|lü)\b""", RegexOption.IGNORE_CASE)
@@ -69,7 +84,8 @@ object PriceTagParser {
         val price: Double,
         val score: Float,
         val primaryLineIndex: Int,
-        val secondaryLineIndex: Int? = null
+        val secondaryLineIndex: Int? = null,
+        val lineHasPerKg: Boolean = false
     )
 
     fun parse(lines: List<OcrLine>): ParsedTag? {
@@ -86,14 +102,15 @@ object PriceTagParser {
             if (barcodeRegex.containsMatchIn(raw)) return@forEachIndexed
 
             val lower = raw.lowercase(trLocale)
-            val isUnitPriceLine = unitPriceKeywords.any { lower.contains(it) }
+            val isExplicitUnitFootnote = explicitUnitFootnoteKeywords.any { lower.contains(it) }
+            val hasPerKg = !isExplicitUnitFootnote && perKgPriceRegex.containsMatchIn(lower)
             val hasCurrency = raw.contains("₺") || Regex("""\bTL\b""", RegexOption.IGNORE_CASE).containsMatchIn(raw)
             val hasPercent = raw.contains("%")
 
             // Remove dates so we don't parse "12.11" from "12.11.2025" as 12.11 TL
             val cleaned = dateRegex.replace(raw, " ")
 
-            // 1. Standard decimal prices (49,90 / 1.249,90 / 49.90)
+            // 1. Standard decimal prices (49,90 / 1.249,90 / 49.90 / 49,90 TL/KG)
             var matchedDecimal = false
             decimalPriceRegex.findAll(cleaned).forEach { match ->
                 val numStr = match.groupValues[1]
@@ -102,9 +119,16 @@ object PriceTagParser {
                     matchedDecimal = true
                     var score = (line.height / medianHeight) * 50f + 40f
                     if (hasCurrency) score += 25f
-                    if (isUnitPriceLine) score -= 75f
+                    if (isExplicitUnitFootnote) score -= 85f
                     if (hasPercent) score -= 40f
-                    candidates.add(PriceCandidate(price, score, index))
+                    candidates.add(
+                        PriceCandidate(
+                            price = price,
+                            score = score,
+                            primaryLineIndex = index,
+                            lineHasPerKg = hasPerKg
+                        )
+                    )
                 }
             }
 
@@ -118,57 +142,85 @@ object PriceTagParser {
                         if (isValidPrice(price)) {
                             var score = (line.height / medianHeight) * 45f + 22f
                             if (hasCurrency) score += 25f
-                            if (isUnitPriceLine) score -= 75f
+                            if (isExplicitUnitFootnote) score -= 85f
                             if (hasPercent) score -= 40f
-                            // Only trust space-split if line is relatively prominent or has currency
                             if (hasCurrency || line.height >= medianHeight * 1.15f) {
-                                candidates.add(PriceCandidate(price, score, index))
+                                candidates.add(
+                                    PriceCandidate(
+                                        price = price,
+                                        score = score,
+                                        primaryLineIndex = index,
+                                        lineHasPerKg = hasPerKg
+                                    )
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // 3. Whole lira with currency ("150 TL", "₺ 75")
+            // 3. Whole lira with currency ("150 TL", "₺ 75", "80 TL/KG")
             if (!matchedDecimal) {
                 currencyWholePriceRegex.findAll(cleaned).forEach { match ->
                     val numStr = match.groupValues[1].ifEmpty { match.groupValues[2] }
                     val price = numStr.toDoubleOrNull()
                     if (price != null && isValidPrice(price)) {
                         var score = (line.height / medianHeight) * 45f + 20f
-                        if (isUnitPriceLine) score -= 75f
+                        if (isExplicitUnitFootnote) score -= 85f
                         if (hasPercent) score -= 40f
-                        candidates.add(PriceCandidate(price, score, index))
+                        candidates.add(
+                            PriceCandidate(
+                                price = price,
+                                score = score,
+                                primaryLineIndex = index,
+                                lineHasPerKg = hasPerKg
+                            )
+                        )
                     }
                 }
             }
 
             // 4. Two-box superscript kurus: big "49" paired with right-adjacent smaller ",90" / "90"
-            if (!matchedDecimal && !isUnitPriceLine) {
+            if (!matchedDecimal && !isExplicitUnitFootnote) {
                 standaloneIntRegex.find(cleaned)?.let { intMatch ->
                     val lira = intMatch.groupValues[1].toIntOrNull()
                     if (lira != null && lira in 1..25000) {
                         val pairIndex = findAdjacentKurusLine(lines, index, line)
                         if (pairIndex != null) {
-                            val kurusMatch = standaloneKurusRegex.find(lines[pairIndex].text.trim())
+                            val pairText = lines[pairIndex].text.trim()
+                            val kurusMatch = standaloneKurusRegex.find(pairText)
                             val kurus = kurusMatch?.groupValues?.get(1)?.toIntOrNull()
                             if (kurus != null) {
                                 val price = lira + kurus / 100.0
                                 if (isValidPrice(price)) {
                                     var score = (line.height / medianHeight) * 55f + 42f
-                                    val pairText = lines[pairIndex].text
                                     if (hasCurrency || pairText.contains("₺") || pairText.contains("TL", ignoreCase = true)) {
                                         score += 20f
                                     }
-                                    candidates.add(PriceCandidate(price, score, index, pairIndex))
+                                    val pairHasPerKg = perKgPriceRegex.containsMatchIn(pairText.lowercase(trLocale))
+                                    candidates.add(
+                                        PriceCandidate(
+                                            price = price,
+                                            score = score,
+                                            primaryLineIndex = index,
+                                            secondaryLineIndex = pairIndex,
+                                            lineHasPerKg = hasPerKg || pairHasPerKg
+                                        )
+                                    )
                                 }
                             }
                         } else if (line.height >= medianHeight * 1.6f) {
-                            // Standalone very large integer without kurus (e.g., big "75")
                             val price = lira.toDouble()
                             if (isValidPrice(price)) {
                                 val score = (line.height / medianHeight) * 35f
-                                candidates.add(PriceCandidate(price, score, index))
+                                candidates.add(
+                                    PriceCandidate(
+                                        price = price,
+                                        score = score,
+                                        primaryLineIndex = index,
+                                        lineHasPerKg = hasPerKg
+                                    )
+                                )
                             }
                         }
                     }
@@ -188,11 +240,36 @@ object PriceTagParser {
 
         val priceTop = lines[best.primaryLineIndex].top
         val productName = extractProductName(lines, excludedIndices, priceTop)
+        val isPerKg = detectPerKgTag(lines, best, productName)
 
         return ParsedTag(
             productName = productName,
-            price = Math.round(best.price * 100.0) / 100.0
+            price = Math.round(best.price * 100.0) / 100.0,
+            isPerKg = isPerKg
         )
+    }
+
+    private fun detectPerKgTag(
+        lines: List<OcrLine>,
+        best: PriceCandidate,
+        productName: String?
+    ): Boolean {
+        if (best.lineHasPerKg) return true
+
+        // If product name explicitly indicates a packaged multi-kg item (e.g. "Söke Un 5 Kg"), it's sold by package
+        if (productName != null && packagedMultiKgRegex.containsMatchIn(productName.lowercase(trLocale))) {
+            return false
+        }
+
+        // Check if any other non-footnote line is a standalone KG / KİLO / KG FİYATI label
+        return lines.any { line ->
+            val lower = line.text.trim().lowercase(trLocale)
+            if (explicitUnitFootnoteKeywords.any { lower.contains(it) }) {
+                false
+            } else {
+                standaloneKgLabelRegex.matches(lower)
+            }
+        }
     }
 
     private fun findAdjacentKurusLine(lines: List<OcrLine>, sourceIndex: Int, source: OcrLine): Int? {
@@ -234,8 +311,9 @@ object PriceTagParser {
             if (raw.length < 2) return@forEachIndexed
 
             val lower = raw.lowercase(trLocale)
+            if (standaloneKgLabelRegex.matches(lower)) return@forEachIndexed
             if (boilerplateKeywords.any { lower.contains(it) }) return@forEachIndexed
-            if (unitPriceKeywords.any { lower.contains(it) } && decimalPriceRegex.containsMatchIn(raw)) return@forEachIndexed
+            if (explicitUnitFootnoteKeywords.any { lower.contains(it) } && decimalPriceRegex.containsMatchIn(raw)) return@forEachIndexed
             if (dateRegex.containsMatchIn(raw)) return@forEachIndexed
             if (barcodeRegex.containsMatchIn(raw)) return@forEachIndexed
 
@@ -256,7 +334,6 @@ object PriceTagParser {
             if (line.bottom <= priceTop + 20) {
                 score += 60f
             }
-            // Prefer moderately descriptive text
             score += (letterCount.coerceAtMost(24) * 1.2f)
 
             nameCandidates.add(NameLine(cleaned, line.top, score))
@@ -279,7 +356,6 @@ object PriceTagParser {
 
     fun parseTurkishNumber(raw: String): Double? {
         val trimmed = raw.trim()
-        // Case: 1.249,90 -> remove dot thousands, replace comma with dot
         val normalized = when {
             trimmed.contains(".") && trimmed.contains(",") -> {
                 if (trimmed.lastIndexOf(',') > trimmed.lastIndexOf('.')) {
@@ -301,7 +377,6 @@ object PriceTagParser {
             if (word.isEmpty()) {
                 word
             } else if (word.any { it.isDigit() } && word.length <= 5) {
-                // Keep units like 500G, 1LT, 250ML compact
                 word.lowercase(trLocale)
             } else {
                 val lower = word.lowercase(trLocale)

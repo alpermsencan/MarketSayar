@@ -56,5 +56,19 @@ object CurrencyFormatter {
         maximumFractionDigits = 2
     }
 
+    private val weightFormat = NumberFormat.getNumberInstance(trLocale).apply {
+        minimumFractionDigits = 0
+        maximumFractionDigits = 2
+    }
+
     fun formatTl(amount: Double): String = "₺${numberFormat.format(amount)}"
+
+    fun formatWeight(weightKg: Double): String {
+        return if (weightKg < 1.0) {
+            val grams = Math.round(weightKg * 1000.0).toInt()
+            "$grams g"
+        } else {
+            "${weightFormat.format(weightKg)} kg"
+        }
+    }
 }

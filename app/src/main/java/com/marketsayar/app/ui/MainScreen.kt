@@ -28,10 +28,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
@@ -41,18 +44,19 @@ import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Scale
 import androidx.compose.material.icons.filled.ShoppingCart
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -81,8 +85,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.marketsayar.app.data.CartStore
+import com.marketsayar.app.data.SavedBasketsState
 import com.marketsayar.app.model.CartItem
 import com.marketsayar.app.model.ParsedTag
+import com.marketsayar.app.model.ShoppingBasket
 import com.marketsayar.app.parser.ScanStabilizer
 import com.marketsayar.app.scanner.CameraScannerPreview
 import com.marketsayar.app.ui.theme.AmberScan
@@ -110,7 +116,15 @@ fun MainScreen() {
     val stabilizer = remember { ScanStabilizer() }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var cartItems by remember { mutableStateOf(cartStore.loadItems()) }
+    val initialState = remember { cartStore.loadState() }
+    var baskets by remember { mutableStateOf(initialState.baskets) }
+    var activeBasketId by remember { mutableStateOf(initialState.activeBasketId) }
+
+    val activeBasket = remember(baskets, activeBasketId) {
+        baskets.find { it.id == activeBasketId } ?: baskets.first()
+    }
+    val cartItems = activeBasket.items
+
     var autoScanEnabled by remember { mutableStateOf(true) }
     var torchEnabled by remember { mutableStateOf(false) }
     var soundEnabled by remember { mutableStateOf(true) }
@@ -120,9 +134,12 @@ fun MainScreen() {
     var viewfinderState by remember { mutableStateOf(ViewfinderState.IDLE) }
     var statusBannerText by remember { mutableStateOf("Etiketi çerçeveye tutun") }
 
+    var pendingWeightTag by remember { mutableStateOf<ParsedTag?>(null) }
     var showManualDialog by remember { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<CartItem?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var renamingBasket by remember { mutableStateOf<ShoppingBasket?>(null) }
+    var showGrandSummaryDialog by remember { mutableStateOf(false) }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -143,26 +160,82 @@ fun MainScreen() {
         }
     }
 
-    fun updateCart(newList: List<CartItem>) {
-        cartItems = newList
-        cartStore.saveItems(newList)
+    fun persist(newBaskets: List<ShoppingBasket>, newActiveId: String = activeBasketId) {
+        val safeBaskets = newBaskets.ifEmpty { listOf(ShoppingBasket(name = "Sepet 1")) }
+        val safeActiveId = if (safeBaskets.any { it.id == newActiveId }) newActiveId else safeBaskets.first().id
+        baskets = safeBaskets
+        activeBasketId = safeActiveId
+        cartStore.saveState(SavedBasketsState(safeBaskets, safeActiveId))
     }
 
-    fun addItem(name: String?, price: Double, quantity: Int = 1, byCamera: Boolean) {
-        val nextNum = cartItems.size + 1
+    fun updateActiveBasketItems(newList: List<CartItem>) {
+        val updated = baskets.map { b ->
+            if (b.id == activeBasket.id) b.copy(items = newList) else b
+        }
+        persist(updated)
+    }
+
+    fun createNewBasket() {
+        val nextIndex = baskets.size + 1
+        var candidateName = "Sepet $nextIndex"
+        var n = nextIndex
+        while (baskets.any { it.name == candidateName }) {
+            n++
+            candidateName = "Sepet $n"
+        }
+        val newBasket = ShoppingBasket(name = candidateName)
+        persist(baskets + newBasket, newBasket.id)
+        stabilizer.reset()
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                message = "$candidateName oluşturuldu ve seçildi",
+                duration = SnackbarDuration.Short
+            )
+        }
+    }
+
+    fun deleteBasket(target: ShoppingBasket) {
+        val remaining = baskets.filterNot { it.id == target.id }
+        if (remaining.isEmpty()) {
+            val fresh = ShoppingBasket(name = "Sepet 1")
+            persist(listOf(fresh), fresh.id)
+        } else {
+            val nextActive = if (activeBasketId == target.id) remaining.first().id else activeBasketId
+            persist(remaining, nextActive)
+        }
+    }
+
+    fun addItem(
+        name: String?,
+        price: Double,
+        quantity: Int = 1,
+        isByWeight: Boolean = false,
+        weightKg: Double = 1.0,
+        byCamera: Boolean
+    ) {
+        val nextNum = activeBasket.items.size + 1
         val finalName = name?.takeIf { it.isNotBlank() } ?: "Ürün #$nextNum"
         val newItem = CartItem(
             name = finalName,
             unitPrice = price,
-            quantity = quantity,
+            quantity = if (isByWeight) 1 else quantity,
+            isByWeight = isByWeight,
+            weightKg = weightKg,
             addedByCamera = byCamera
         )
-        updateCart(listOf(newItem) + cartItems)
+        val targetBasketId = activeBasket.id
+        updateActiveBasketItems(listOf(newItem) + activeBasket.items)
 
         if (byCamera) {
             FeedbackHelper.triggerScanSuccess(context, playSound = soundEnabled)
             viewfinderState = ViewfinderState.ADDED
-            statusBannerText = "Eklendi: $finalName • ${CurrencyFormatter.formatTl(price)}"
+            val summaryPrice = CurrencyFormatter.formatTl(newItem.lineTotal)
+            statusBannerText = if (isByWeight) {
+                "Eklendi: $finalName (${CurrencyFormatter.formatWeight(weightKg)}) • $summaryPrice"
+            } else {
+                "Eklendi: $finalName • $summaryPrice"
+            }
             scope.launch {
                 delay(1200L)
                 if (viewfinderState == ViewfinderState.ADDED) {
@@ -172,36 +245,103 @@ fun MainScreen() {
             }
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
+                val msg = if (isByWeight) {
+                    "Eklendi: $finalName (${CurrencyFormatter.formatWeight(weightKg)} = $summaryPrice)"
+                } else {
+                    "Eklendi: $finalName ($summaryPrice)"
+                }
                 val result = snackbarHostState.showSnackbar(
-                    message = "Eklendi: $finalName (${CurrencyFormatter.formatTl(price)})",
+                    message = msg,
                     actionLabel = "Geri Al",
                     duration = SnackbarDuration.Short
                 )
                 if (result == SnackbarResult.ActionPerformed) {
-                    updateCart(cartItems.filterNot { it.id == newItem.id })
+                    val reverted = baskets.map { b ->
+                        if (b.id == targetBasketId) b.copy(items = b.items.filterNot { it.id == newItem.id }) else b
+                    }
+                    persist(reverted)
                     stabilizer.reset()
                 }
             }
         }
     }
 
-    val totalAmount = remember(cartItems) { cartItems.sumOf { it.lineTotal } }
-    val totalPieces = remember(cartItems) { cartItems.sumOf { it.quantity } }
+    fun handleConfirmedTag(tag: ParsedTag) {
+        if (tag.isPerKg) {
+            FeedbackHelper.triggerScanSuccess(context, playSound = soundEnabled)
+            viewfinderState = ViewfinderState.ADDED
+            statusBannerText = "Kiloluk ürün: ${CurrencyFormatter.formatTl(tag.price)}/kg"
+            pendingWeightTag = tag
+        } else {
+            addItem(
+                name = tag.productName,
+                price = tag.price,
+                byCamera = true
+            )
+        }
+    }
+
+    val activeTotal = activeBasket.totalAmount
+    val activePieces = activeBasket.totalCount
+    val grandTotal = remember(baskets) { baskets.sumOf { it.totalAmount } }
+    val grandItemCount = remember(baskets) { baskets.sumOf { it.totalCount } }
+
+    val anyDialogOpen = pendingWeightTag != null || showManualDialog || editingItem != null ||
+        showClearConfirm || renamingBasket != null || showGrandSummaryDialog
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
-        containerColor = MaterialTheme.colorScheme.background
+        containerColor = MaterialTheme.colorScheme.background,
+        bottomBar = {
+            // Always-visible Grand Total bar at the bottom
+            Surface(
+                color = SlateDark,
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showGrandSummaryDialog = true }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text(
+                            text = "GENEL TOPLAM",
+                            color = EmeraldBright,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp
+                        )
+                        Text(
+                            text = "${baskets.size} sepet • $grandItemCount ürün (detay için dokun)",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 11.sp
+                        )
+                    }
+                    Text(
+                        text = CurrencyFormatter.formatTl(grandTotal),
+                        color = Color.White,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+        }
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(bottom = innerPadding.calculateBottomPadding())
-                .navigationBarsPadding()
         ) {
             // Top Dark Header + Live Camera Scanner
             Surface(
                 color = SlateDark,
-                shape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp),
+                shape = RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp),
                 shadowElevation = 6.dp
             ) {
                 Column(
@@ -237,7 +377,6 @@ fun MainScreen() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            // Auto-Scan Toggle Pill
                             Surface(
                                 onClick = {
                                     autoScanEnabled = !autoScanEnabled
@@ -292,7 +431,7 @@ fun MainScreen() {
                                 modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (soundEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                                    imageVector = if (soundEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
                                     contentDescription = "Ses",
                                     tint = if (soundEnabled) Color.White else Color.White.copy(alpha = 0.45f),
                                     modifier = Modifier.size(20.dp)
@@ -318,7 +457,7 @@ fun MainScreen() {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(245.dp)
+                                .height(215.dp)
                                 .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
                         ) {
                             if (hasCameraPermission) {
@@ -331,28 +470,23 @@ fun MainScreen() {
                                         CameraScannerPreview(
                                             modifier = Modifier.fillMaxSize(),
                                             torchEnabled = torchEnabled,
-                                            isScanningActive = !showManualDialog && editingItem == null,
+                                            isScanningActive = !anyDialogOpen,
                                             onTagDetected = { parsed ->
                                                 latestLiveTag = parsed
                                                 if (autoScanEnabled) {
                                                     when (val res = stabilizer.onFrame(parsed)) {
                                                         is ScanStabilizer.Result.Confirmed -> {
-                                                            addItem(
-                                                                name = res.tag.productName,
-                                                                price = res.tag.price,
-                                                                byCamera = true
-                                                            )
+                                                            handleConfirmedTag(res.tag)
                                                         }
                                                         is ScanStabilizer.Result.Reading -> {
                                                             if (viewfinderState != ViewfinderState.ADDED) {
                                                                 viewfinderState = ViewfinderState.READING
                                                                 val pName = res.tag.productName?.let { "$it • " } ?: ""
-                                                                statusBannerText = "Okunuyor: $pName${CurrencyFormatter.formatTl(res.tag.price)}"
+                                                                val suffix = if (res.tag.isPerKg) "/kg" else ""
+                                                                statusBannerText = "Okunuyor: $pName${CurrencyFormatter.formatTl(res.tag.price)}$suffix"
                                                             }
                                                         }
-                                                        is ScanStabilizer.Result.Cooldown -> {
-                                                            // Keep status calm while pointing at same tag
-                                                        }
+                                                        is ScanStabilizer.Result.Cooldown -> Unit
                                                         is ScanStabilizer.Result.Idle -> {
                                                             if (viewfinderState != ViewfinderState.ADDED) {
                                                                 viewfinderState = ViewfinderState.IDLE
@@ -364,7 +498,8 @@ fun MainScreen() {
                                                     if (parsed != null) {
                                                         viewfinderState = ViewfinderState.READING
                                                         val pName = parsed.productName?.let { "$it • " } ?: ""
-                                                        statusBannerText = "$pName${CurrencyFormatter.formatTl(parsed.price)}"
+                                                        val suffix = if (parsed.isPerKg) "/kg" else ""
+                                                        statusBannerText = "$pName${CurrencyFormatter.formatTl(parsed.price)}$suffix"
                                                     } else if (viewfinderState != ViewfinderState.ADDED) {
                                                         viewfinderState = ViewfinderState.IDLE
                                                         statusBannerText = "Etikete tutun ve Ekle'ye basın"
@@ -373,13 +508,11 @@ fun MainScreen() {
                                             }
                                         )
 
-                                        // Viewfinder Corner Brackets Overlay
                                         ViewfinderOverlay(
                                             state = viewfinderState,
                                             modifier = Modifier.fillMaxSize()
                                         )
 
-                                        // Live Status Pill at bottom of camera
                                         Row(
                                             modifier = Modifier
                                                 .align(Alignment.BottomCenter)
@@ -406,13 +539,10 @@ fun MainScreen() {
                                                 )
                                             }
 
-                                            // Manual capture button when Auto-Scan is OFF
                                             if (!autoScanEnabled && latestLiveTag != null) {
                                                 Button(
                                                     onClick = {
-                                                        latestLiveTag?.let { tag ->
-                                                            addItem(tag.productName, tag.price, byCamera = true)
-                                                        }
+                                                        latestLiveTag?.let { handleConfirmedTag(it) }
                                                     },
                                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                                                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldBright),
@@ -425,7 +555,6 @@ fun MainScreen() {
                                     }
                                 }
                             } else {
-                                // Camera Permission Request Card
                                 Surface(
                                     modifier = Modifier.fillMaxSize(),
                                     shape = RoundedCornerShape(18.dp),
@@ -434,7 +563,7 @@ fun MainScreen() {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .padding(20.dp),
+                                            .padding(18.dp),
                                         verticalArrangement = Arrangement.Center,
                                         horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
@@ -442,20 +571,18 @@ fun MainScreen() {
                                             imageVector = Icons.Default.CameraAlt,
                                             contentDescription = null,
                                             tint = EmeraldBright,
-                                            modifier = Modifier.size(38.dp)
+                                            modifier = Modifier.size(34.dp)
                                         )
-                                        Spacer(modifier = Modifier.height(10.dp))
+                                        Spacer(modifier = Modifier.height(8.dp))
                                         Text(
                                             text = "Etiketleri otomatik okumak için kamera izni gerekiyor.",
                                             color = Color.White,
                                             textAlign = TextAlign.Center,
-                                            fontSize = 14.sp
+                                            fontSize = 13.sp
                                         )
-                                        Spacer(modifier = Modifier.height(12.dp))
+                                        Spacer(modifier = Modifier.height(10.dp))
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Button(
-                                                onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }
-                                            ) {
+                                            Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
                                                 Text("İzin Ver")
                                             }
                                             TextButton(
@@ -478,38 +605,140 @@ fun MainScreen() {
                 }
             }
 
-            // Grand Total Summary Bar
+            // Multi-Basket Selector Row (Each basket shows its own subtotal + "+ Yeni Sepet")
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(baskets, key = { it.id }) { basket ->
+                    val isSelected = basket.id == activeBasket.id
+                    Surface(
+                        onClick = {
+                            activeBasketId = basket.id
+                            persist(baskets, basket.id)
+                            stabilizer.reset()
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSelected) EmeraldPrimary else Color.White,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (isSelected) EmeraldPrimary else Color(0xFFE2E8F0)
+                        ),
+                        shadowElevation = if (isSelected) 3.dp else 1.dp
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = basket.name,
+                                    color = if (isSelected) Color.White else SlateDark,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "(${basket.items.size})",
+                                    color = if (isSelected) Color.White.copy(alpha = 0.85f) else SlateMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Text(
+                                text = CurrencyFormatter.formatTl(basket.totalAmount),
+                                color = if (isSelected) EmeraldLight else EmeraldPrimary,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+
+                item(key = "add_new_basket") {
+                    Surface(
+                        onClick = { createNewBasket() },
+                        shape = RoundedCornerShape(14.dp),
+                        color = EmeraldLight,
+                        border = BorderStroke(1.dp, EmeraldBright.copy(alpha = 0.5f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Yeni Sepet",
+                                tint = EmeraldPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Yeni Sepet",
+                                color = EmeraldPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Active Basket Summary Card
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                shape = RoundedCornerShape(18.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable { renamingBasket = activeBasket }
+                        ) {
+                            Text(
+                                text = "${activeBasket.name.uppercase()} TOPLAMI",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = SlateMuted,
+                                letterSpacing = 0.6.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = "Sepeti Düzenle",
+                                tint = SlateMuted,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                         Text(
-                            text = "TOPLAM TUTAR",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SlateMuted,
-                            letterSpacing = 0.8.sp
-                        )
-                        Text(
-                            text = CurrencyFormatter.formatTl(totalAmount),
-                            fontSize = 28.sp,
+                            text = CurrencyFormatter.formatTl(activeTotal),
+                            fontSize = 24.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = SlateDark
                         )
                         Text(
-                            text = if (cartItems.isEmpty()) "Sepet boş" else "${cartItems.size} çeşit • $totalPieces adet",
+                            text = if (cartItems.isEmpty()) {
+                                "Bu sepet boş"
+                            } else {
+                                "${cartItems.size} çeşit • $activePieces adet"
+                            },
                             fontSize = 12.sp,
                             color = EmeraldPrimary,
                             fontWeight = FontWeight.Medium
@@ -522,8 +751,8 @@ fun MainScreen() {
                     ) {
                         FilledTonalButton(
                             onClick = { showManualDialog = true },
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Add,
@@ -534,16 +763,16 @@ fun MainScreen() {
                             Text("Manuel", fontWeight = FontWeight.SemiBold)
                         }
 
-                        if (cartItems.isNotEmpty()) {
+                        if (cartItems.isNotEmpty() || baskets.size > 1) {
                             IconButton(
                                 onClick = { showClearConfirm = true },
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(40.dp)
                                     .background(DangerRed.copy(alpha = 0.1f), CircleShape)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.DeleteOutline,
-                                    contentDescription = "Sepeti Temizle",
+                                    contentDescription = "Sepeti Temizle/Sil",
                                     tint = DangerRed
                                 )
                             }
@@ -552,12 +781,12 @@ fun MainScreen() {
                 }
             }
 
-            // Shopping Cart List
+            // Shopping Cart List for Active Basket
             if (cartItems.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 32.dp),
+                        .padding(horizontal = 28.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -565,20 +794,21 @@ fun MainScreen() {
                             imageVector = Icons.Default.ShoppingCart,
                             contentDescription = null,
                             tint = SlateMuted.copy(alpha = 0.35f),
-                            modifier = Modifier.size(52.dp)
+                            modifier = Modifier.size(46.dp)
                         )
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Kamerayı raf etiketine tutun",
+                            text = "${activeBasket.name} için kamerayı etikete tutun",
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
-                            color = SlateDark
+                            fontSize = 15.sp,
+                            color = SlateDark,
+                            textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Ürün adı ve fiyatı otomatik okunup sepete eklenir. İsterseniz Manuel butonuyla da ekleyebilirsiniz.",
+                            text = "Normal ürünler otomatik eklenir; kiloluk (TL/kg) etiketlerde ağırlık sorulup otomatik hesaplanır.",
                             textAlign = TextAlign.Center,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             color = SlateMuted
                         )
                     }
@@ -586,7 +816,7 @@ fun MainScreen() {
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 20.dp),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(cartItems, key = { it.id }) { item ->
@@ -594,21 +824,35 @@ fun MainScreen() {
                             item = item,
                             onEdit = { editingItem = item },
                             onIncrement = {
-                                updateCart(
-                                    cartItems.map {
-                                        if (it.id == item.id) it.copy(quantity = it.quantity + 1) else it
-                                    }
-                                )
+                                if (item.isByWeight) {
+                                    val nextKg = Math.round((item.weightKg + 0.25) * 100.0) / 100.0
+                                    updateActiveBasketItems(
+                                        cartItems.map { if (it.id == item.id) it.copy(weightKg = nextKg) else it }
+                                    )
+                                } else {
+                                    updateActiveBasketItems(
+                                        cartItems.map { if (it.id == item.id) it.copy(quantity = it.quantity + 1) else it }
+                                    )
+                                }
                             },
                             onDecrement = {
-                                if (item.quantity <= 1) {
-                                    updateCart(cartItems.filterNot { it.id == item.id })
+                                if (item.isByWeight) {
+                                    val nextKg = Math.round((item.weightKg - 0.25) * 100.0) / 100.0
+                                    if (nextKg <= 0.0) {
+                                        updateActiveBasketItems(cartItems.filterNot { it.id == item.id })
+                                    } else {
+                                        updateActiveBasketItems(
+                                            cartItems.map { if (it.id == item.id) it.copy(weightKg = nextKg) else it }
+                                        )
+                                    }
                                 } else {
-                                    updateCart(
-                                        cartItems.map {
-                                            if (it.id == item.id) it.copy(quantity = it.quantity - 1) else it
-                                        }
-                                    )
+                                    if (item.quantity <= 1) {
+                                        updateActiveBasketItems(cartItems.filterNot { it.id == item.id })
+                                    } else {
+                                        updateActiveBasketItems(
+                                            cartItems.map { if (it.id == item.id) it.copy(quantity = it.quantity - 1) else it }
+                                        )
+                                    }
                                 }
                             }
                         )
@@ -618,13 +862,44 @@ fun MainScreen() {
         }
     }
 
+    // Per-KG weight entry prompt triggered automatically by camera
+    pendingWeightTag?.let { kgTag ->
+        WeightEntryDialog(
+            initialName = kgTag.productName,
+            pricePerKg = kgTag.price,
+            defaultProductNumber = activeBasket.items.size + 1,
+            onDismiss = {
+                pendingWeightTag = null
+                viewfinderState = ViewfinderState.IDLE
+                statusBannerText = "Sonraki etiketi tutun"
+            },
+            onConfirm = { name, pricePerKg, weightKg ->
+                pendingWeightTag = null
+                addItem(
+                    name = name,
+                    price = pricePerKg,
+                    isByWeight = true,
+                    weightKg = weightKg,
+                    byCamera = true
+                )
+            }
+        )
+    }
+
     if (showManualDialog) {
         ItemEntryDialog(
             existingItem = null,
-            defaultProductNumber = cartItems.size + 1,
+            defaultProductNumber = activeBasket.items.size + 1,
             onDismiss = { showManualDialog = false },
-            onSave = { name, price, qty ->
-                addItem(name = name, price = price, quantity = qty, byCamera = false)
+            onSave = { name, price, qty, isByWeight, weightKg ->
+                addItem(
+                    name = name,
+                    price = price,
+                    quantity = qty,
+                    isByWeight = isByWeight,
+                    weightKg = weightKg,
+                    byCamera = false
+                )
                 showManualDialog = false
             }
         )
@@ -633,19 +908,63 @@ fun MainScreen() {
     editingItem?.let { current ->
         ItemEntryDialog(
             existingItem = current,
-            defaultProductNumber = cartItems.size,
+            defaultProductNumber = activeBasket.items.size,
             onDismiss = { editingItem = null },
-            onSave = { name, price, qty ->
-                updateCart(
+            onSave = { name, price, qty, isByWeight, weightKg ->
+                updateActiveBasketItems(
                     cartItems.map {
-                        if (it.id == current.id) it.copy(name = name, unitPrice = price, quantity = qty) else it
+                        if (it.id == current.id) {
+                            it.copy(
+                                name = name,
+                                unitPrice = price,
+                                quantity = qty,
+                                isByWeight = isByWeight,
+                                weightKg = weightKg
+                            )
+                        } else it
                     }
                 )
                 editingItem = null
             },
             onDelete = {
-                updateCart(cartItems.filterNot { it.id == current.id })
+                updateActiveBasketItems(cartItems.filterNot { it.id == current.id })
                 editingItem = null
+            }
+        )
+    }
+
+    renamingBasket?.let { target ->
+        var newName by remember(target.id) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renamingBasket = null },
+            title = { Text("Sepet Adını Düzenle", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Sepet Adı") },
+                    placeholder = { Text("Örn: Manav, Mutfak, Misafir...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = newName.trim()
+                        if (trimmed.isNotEmpty()) {
+                            persist(baskets.map { if (it.id == target.id) it.copy(name = trimmed) else it })
+                        }
+                        renamingBasket = null
+                    }
+                ) {
+                    Text("Kaydet")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingBasket = null }) {
+                    Text("İptal")
+                }
             }
         )
     }
@@ -653,23 +972,113 @@ fun MainScreen() {
     if (showClearConfirm) {
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
-            title = { Text("Sepeti temizle?", fontWeight = FontWeight.Bold) },
-            text = { Text("Listedeki tüm ürünler (${cartItems.size} çeşit) silinecek.") },
+            title = { Text("${activeBasket.name} temizlensin mi?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    if (baskets.size > 1) {
+                        "Bu sepetin içindeki ürünleri temizleyebilir veya sepeti tamamen silebilirsiniz."
+                    } else {
+                        "Bu sepetteki tüm ürünler (${cartItems.size} çeşit) silinecek."
+                    }
+                )
+            },
             confirmButton = {
-                Button(
-                    onClick = {
-                        updateCart(emptyList())
-                        stabilizer.reset()
-                        showClearConfirm = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
-                ) {
-                    Text("Temizle")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (baskets.size > 1) {
+                        TextButton(
+                            onClick = {
+                                deleteBasket(activeBasket)
+                                stabilizer.reset()
+                                showClearConfirm = false
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = DangerRed)
+                        ) {
+                            Text("Sepeti Sil")
+                        }
+                    }
+                    if (cartItems.isNotEmpty()) {
+                        Button(
+                            onClick = {
+                                updateActiveBasketItems(emptyList())
+                                stabilizer.reset()
+                                showClearConfirm = false
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = DangerRed)
+                        ) {
+                            Text("İçini Boşalt")
+                        }
+                    }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirm = false }) {
                     Text("İptal")
+                }
+            }
+        )
+    }
+
+    if (showGrandSummaryDialog) {
+        AlertDialog(
+            onDismissRequest = { showGrandSummaryDialog = false },
+            title = { Text("Tüm Sepetlerin Özeti", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    baskets.forEach { basket ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    activeBasketId = basket.id
+                                    persist(baskets, basket.id)
+                                    showGrandSummaryDialog = false
+                                }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = basket.name,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (basket.id == activeBasket.id) EmeraldPrimary else SlateDark
+                                )
+                                Text(
+                                    text = "${basket.items.size} çeşit • ${basket.totalCount} ürün",
+                                    fontSize = 12.sp,
+                                    color = SlateMuted
+                                )
+                            }
+                            Text(
+                                text = CurrencyFormatter.formatTl(basket.totalAmount),
+                                fontWeight = FontWeight.Bold,
+                                color = SlateDark
+                            )
+                        }
+                    }
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "GENEL TOPLAM",
+                            fontWeight = FontWeight.ExtraBold,
+                            color = SlateDark
+                        )
+                        Text(
+                            text = CurrencyFormatter.formatTl(grandTotal),
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 18.sp,
+                            color = EmeraldPrimary
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showGrandSummaryDialog = false }) {
+                    Text("Tamam")
                 }
             }
         )
@@ -698,16 +1107,12 @@ private fun ViewfinderOverlay(
         val cornerLen = 28.dp.toPx()
         val strokeW = 3.5.dp.toPx()
 
-        // Top-Left
         drawLine(frameColor, Offset(left, top), Offset(left + cornerLen, top), strokeW, StrokeCap.Round)
         drawLine(frameColor, Offset(left, top), Offset(left, top + cornerLen), strokeW, StrokeCap.Round)
-        // Top-Right
         drawLine(frameColor, Offset(right, top), Offset(right - cornerLen, top), strokeW, StrokeCap.Round)
         drawLine(frameColor, Offset(right, top), Offset(right, top + cornerLen), strokeW, StrokeCap.Round)
-        // Bottom-Left
         drawLine(frameColor, Offset(left, bottom), Offset(left + cornerLen, bottom), strokeW, StrokeCap.Round)
         drawLine(frameColor, Offset(left, bottom), Offset(left, bottom - cornerLen), strokeW, StrokeCap.Round)
-        // Bottom-Right
         drawLine(frameColor, Offset(right, bottom), Offset(right - cornerLen, bottom), strokeW, StrokeCap.Round)
         drawLine(frameColor, Offset(right, bottom), Offset(right, bottom - cornerLen), strokeW, StrokeCap.Round)
     }
@@ -734,20 +1139,31 @@ private fun CartItemRow(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Camera / Manual badge icon
             Box(
                 modifier = Modifier
                     .size(36.dp)
                     .background(
-                        color = if (item.addedByCamera) EmeraldLight else Color(0xFFE2E8F0),
+                        color = when {
+                            item.isByWeight -> Color(0xFFFEF3C7)
+                            item.addedByCamera -> EmeraldLight
+                            else -> Color(0xFFE2E8F0)
+                        },
                         shape = RoundedCornerShape(10.dp)
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (item.addedByCamera) Icons.Default.CameraAlt else Icons.Default.Edit,
+                    imageVector = when {
+                        item.isByWeight -> Icons.Default.Scale
+                        item.addedByCamera -> Icons.Default.CameraAlt
+                        else -> Icons.Default.Edit
+                    },
                     contentDescription = null,
-                    tint = if (item.addedByCamera) EmeraldPrimary else SlateMuted,
+                    tint = when {
+                        item.isByWeight -> Color(0xFFD97706)
+                        item.addedByCamera -> EmeraldPrimary
+                        else -> SlateMuted
+                    },
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -765,10 +1181,10 @@ private fun CartItemRow(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (item.quantity > 1) {
-                        "${item.quantity} × ${CurrencyFormatter.formatTl(item.unitPrice)}"
-                    } else {
-                        CurrencyFormatter.formatTl(item.unitPrice)
+                    text = when {
+                        item.isByWeight -> "${CurrencyFormatter.formatWeight(item.weightKg)} × ${CurrencyFormatter.formatTl(item.unitPrice)}/kg"
+                        item.quantity > 1 -> "${item.quantity} × ${CurrencyFormatter.formatTl(item.unitPrice)}"
+                        else -> CurrencyFormatter.formatTl(item.unitPrice)
                     },
                     fontSize = 13.sp,
                     color = SlateMuted
@@ -777,7 +1193,6 @@ private fun CartItemRow(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            // Quantity Stepper + Line Total
             Column(horizontalAlignment = Alignment.End) {
                 Text(
                     text = CurrencyFormatter.formatTl(item.lineTotal),
@@ -802,9 +1217,9 @@ private fun CartItemRow(
                     }
 
                     Text(
-                        text = item.quantity.toString(),
+                        text = if (item.isByWeight) CurrencyFormatter.formatWeight(item.weightKg) else item.quantity.toString(),
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         color = SlateDark
                     )
 
